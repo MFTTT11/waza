@@ -9,9 +9,33 @@ import (
 	"time"
 
 	"github.com/microsoft/waza/internal/checks"
+	"github.com/microsoft/waza/internal/clierrors"
 	"github.com/microsoft/waza/internal/projectconfig"
 	"github.com/microsoft/waza/internal/workspace"
 )
+
+const exitConfigError = 2
+
+func loadProjectConfig(startDir string) (*projectconfig.ProjectConfig, error) {
+	cfg, err := projectconfig.Load(startDir)
+	if err != nil {
+		return nil, &clierrors.ExitCodeError{Code: exitConfigError, Err: err}
+	}
+	return cfg, nil
+}
+
+func isProjectConfigError(err error) bool {
+	_, ok := errors.AsType[*projectconfig.LoadError](err)
+	return ok
+}
+
+func detectOptionsFromConfig(cfg *projectconfig.ProjectConfig) []workspace.DetectOption {
+	return []workspace.DetectOption{
+		workspace.WithSkillsDir(cfg.Paths.Skills),
+		workspace.WithEvalsDir(cfg.Paths.Evals),
+		workspace.WithEvalFile(cfg.Files.EvalFile),
+	}
+}
 
 // FileResult holds token count results for a single file.
 type FileResult struct {
@@ -104,20 +128,36 @@ func resolveSkillArg(rootDir, arg string, opts ...workspace.DetectOption) (skill
 
 // ConfigDetectOptions loads .waza.yaml project config and returns workspace
 // DetectOptions derived from the configured paths.
-func ConfigDetectOptions() []workspace.DetectOption {
+func ConfigDetectOptions() ([]workspace.DetectOption, error) {
 	wd, err := os.Getwd()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("getting current directory: %w", err)
 	}
-	cfg, err := projectconfig.Load(wd)
+	return configDetectOptions(wd)
+}
+
+func configDetectOptions(dir string) ([]workspace.DetectOption, error) {
+	cfg, err := loadProjectConfig(dir)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return []workspace.DetectOption{
-		workspace.WithSkillsDir(cfg.Paths.Skills),
-		workspace.WithEvalsDir(cfg.Paths.Evals),
-		workspace.WithEvalFile(cfg.Files.EvalFile),
+	return detectOptionsFromConfig(cfg), nil
+}
+
+func resolveSkillArgWithConfig(rootDir, arg string) (skillDir string, isPath bool, err error) {
+	detectOpts, err := configDetectOptions(rootDir)
+	if err != nil {
+		return "", false, err
 	}
+	return resolveSkillArg(rootDir, arg, detectOpts...)
+}
+
+func detectWorkspaceWithConfig(rootDir string) (*workspace.WorkspaceContext, error) {
+	detectOpts, err := configDetectOptions(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	return workspace.DetectContext(rootDir, detectOpts...)
 }
 
 // resolveLimitsConfig returns a TokenLimitsConfig using .waza.yaml as the
@@ -130,10 +170,13 @@ func ConfigDetectOptions() []workspace.DetectOption {
 //  1. .waza.yaml tokens.limits (primary)
 //  2. .token-limits.json (deprecated; migrate to .waza.yaml)
 //  3. Built-in defaults
-func resolveLimitsConfig(skillDir string) (cfg checks.TokenLimitsConfig, usedLegacy bool) {
+func resolveLimitsConfig(skillDir string) (cfg checks.TokenLimitsConfig, usedLegacy bool, err error) {
 	// Primary: .waza.yaml tokens.limits
-	pcfg, err := projectconfig.Load(skillDir)
-	if err == nil && hasConfiguredTokenLimits(pcfg.Tokens.Limits) {
+	pcfg, err := loadProjectConfig(skillDir)
+	if err != nil {
+		return checks.TokenLimitsConfig{}, false, err
+	}
+	if hasConfiguredTokenLimits(pcfg.Tokens.Limits) {
 		defaults := pcfg.Tokens.Limits.Defaults
 		if defaults == nil {
 			defaults = make(map[string]int)
@@ -145,16 +188,16 @@ func resolveLimitsConfig(skillDir string) (cfg checks.TokenLimitsConfig, usedLeg
 		return checks.TokenLimitsConfig{
 			Defaults:  defaults,
 			Overrides: overrides,
-		}, false
+		}, false, nil
 	}
 
 	// Legacy fallback: .token-limits.json — let Check() load it.
 	if _, statErr := os.Stat(filepath.Join(skillDir, ".token-limits.json")); statErr == nil {
-		return checks.TokenLimitsConfig{}, true
+		return checks.TokenLimitsConfig{}, true, nil
 	}
 
 	// Neither source has limits — Check() will apply built-in defaults.
-	return checks.TokenLimitsConfig{}, false
+	return checks.TokenLimitsConfig{}, false, nil
 }
 
 // hasConfiguredTokenLimits reports whether the user declared a token limits

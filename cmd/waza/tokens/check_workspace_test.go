@@ -120,17 +120,16 @@ func TestWorkspace_CheckSkillWithDefaultSkillsDir(t *testing.T) {
 	assert.Contains(t, result, "1/1 files within limits")
 }
 
-// --- configDetectOptions behavior: malformed .waza.yaml → warn, don't crash ---
+// --- configDetectOptions behavior: malformed .waza.yaml → reject with config error ---
 
-// [NEEDS-IMPL] Malformed .waza.yaml should not prevent check from running.
-// The command should fall back to defaults when config parsing fails.
+// Malformed .waza.yaml must fail with a project config error instead of silently falling back to defaults.
 func TestWorkspace_CheckSkillWithMalformedConfig(t *testing.T) {
 	dir := t.TempDir()
 
 	// Write invalid YAML that will fail to parse
 	writeWazaYaml(t, dir, "{{{{invalid yaml content that cannot be parsed")
 
-	// Create skill in the default skills/ dir (fallback)
+	// Create skill in the default skills/ dir
 	writeSkill(t, filepath.Join(dir, "skills", "gamma"), "gamma")
 
 	t.Chdir(dir)
@@ -139,12 +138,10 @@ func TestWorkspace_CheckSkillWithMalformedConfig(t *testing.T) {
 	cmd := newCheckCmd()
 	cmd.SetOut(out)
 	cmd.SetArgs([]string{"gamma"})
-	// Should not crash — should gracefully fall back to default skills dir
 	err := cmd.Execute()
-	require.NoError(t, err, "malformed .waza.yaml should not cause check to fail; should fall back to defaults")
-
-	result := out.String()
-	assert.Contains(t, result, "SKILL.md")
+	require.Error(t, err, "malformed .waza.yaml must fail instead of falling back to defaults")
+	require.ErrorContains(t, err, ".waza.yaml")
+	require.Empty(t, out.String())
 }
 
 // --- No-args workspace detection ---

@@ -17,8 +17,9 @@ import (
 
 func newProfileCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "profile [skill-name | path]",
-		Short: "Structural analysis of SKILL.md files",
+		Use:          "profile [skill-name | path]",
+		Short:        "Structural analysis of SKILL.md files",
+		SilenceUsage: true,
 		Long: `Analyze the structure of SKILL.md files, reporting token count,
 section count, code block count, and workflow step detection.
 
@@ -50,12 +51,8 @@ const sectionWarningMinimum = 3
 
 // tokenWarningThreshold returns the configured token warning threshold,
 // falling back to 2500 if not set in .waza.yaml.
-func tokenWarningThreshold() int {
-	cfg, err := projectconfig.Load(".")
-	if err != nil || cfg == nil {
-		return projectconfig.DefaultTokenWarningThreshold
-	}
-	if cfg.Tokens.WarningThreshold <= 0 {
+func tokenWarningThreshold(cfg *projectconfig.ProjectConfig) int {
+	if cfg == nil || cfg.Tokens.WarningThreshold <= 0 {
 		return projectconfig.DefaultTokenWarningThreshold
 	}
 	return cfg.Tokens.WarningThreshold
@@ -64,7 +61,7 @@ func tokenWarningThreshold() int {
 var numberedStepRe = regexp.MustCompile(`(?m)^\s*\d+\.\s+`)
 
 // analyzeSkillProfile performs structural analysis on SKILL.md content.
-func analyzeSkillProfile(content string, relPath string, counter tokens.Counter) *SkillProfile {
+func analyzeSkillProfile(content string, relPath string, counter tokens.Counter, threshold int) *SkillProfile {
 	name := inferSkillName(relPath)
 	toks := counter.Count(content)
 	sections := countSections(content)
@@ -82,7 +79,6 @@ func analyzeSkillProfile(content string, relPath string, counter tokens.Counter)
 	if steps == 0 {
 		warnings = append(warnings, "no workflow steps detected")
 	}
-	threshold := tokenWarningThreshold()
 	if toks > threshold {
 		warnings = append(warnings, fmt.Sprintf("token count %d exceeds %d", toks, threshold))
 	}
@@ -161,18 +157,13 @@ func runProfile(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("getting current directory: %w", err)
 	}
 
-	// If the first arg looks like a skill name, resolve via workspace
-	if len(args) > 0 && !workspace.LooksLikePath(args[0]) {
-		ctx, ctxErr := workspace.DetectContext(rootDir)
-		if ctxErr != nil {
-			return fmt.Errorf("detecting workspace: %w", ctxErr)
-		}
-		si, findErr := workspace.FindSkill(ctx, args[0])
-		if findErr != nil {
-			return findErr
-		}
-		rootDir = si.Dir
-		args = nil
+	projectCfg, err := loadProjectConfig(rootDir)
+	if err != nil {
+		return err
+	}
+	rootDir, args, err = resolveProfileScope(rootDir, args, projectCfg)
+	if err != nil {
+		return err
 	}
 
 	// Find SKILL.md files specifically
@@ -190,6 +181,7 @@ func runProfile(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	threshold := tokenWarningThreshold(projectCfg)
 	var profiles []*SkillProfile
 	for _, f := range files {
 		content, readErr := os.ReadFile(f)
@@ -201,7 +193,7 @@ func runProfile(cmd *cobra.Command, args []string) error {
 			rel = f
 		}
 		rel = filepath.ToSlash(filepath.Clean(rel))
-		profiles = append(profiles, analyzeSkillProfile(string(content), rel, counter))
+		profiles = append(profiles, analyzeSkillProfile(string(content), rel, counter, threshold))
 	}
 
 	out := cmd.OutOrStdout()
@@ -210,6 +202,22 @@ func runProfile(cmd *cobra.Command, args []string) error {
 	}
 	outputProfileText(out, profiles)
 	return nil
+}
+
+func resolveProfileScope(rootDir string, args []string, cfg *projectconfig.ProjectConfig) (string, []string, error) {
+	// If the first arg looks like a skill name, resolve via workspace
+	if len(args) > 0 && !workspace.LooksLikePath(args[0]) {
+		ctx, ctxErr := workspace.DetectContext(rootDir, detectOptionsFromConfig(cfg)...)
+		if ctxErr != nil {
+			return "", nil, fmt.Errorf("detecting workspace: %w", ctxErr)
+		}
+		si, findErr := workspace.FindSkill(ctx, args[0])
+		if findErr != nil {
+			return "", nil, findErr
+		}
+		return si.Dir, nil, nil
+	}
+	return rootDir, args, nil
 }
 
 // findSkillFiles finds SKILL.md files in the given paths or rootDir.

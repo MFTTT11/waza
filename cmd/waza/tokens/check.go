@@ -21,8 +21,9 @@ import (
 
 func newCheckCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "check [skill-name | paths...]",
-		Short: "Check files against token limits",
+		Use:          "check [skill-name | paths...]",
+		Short:        "Check files against token limits",
+		SilenceUsage: true,
 		Long: `Check markdown files against token limits.
 
 Limits are resolved in priority order:
@@ -90,36 +91,14 @@ func runCheck(cmd *cobra.Command, args []string) error {
 	}
 	workspaceRoot := rootDir
 
-	var paths []string
-
-	if len(args) > 0 && workspace.LooksLikePath(args[0]) {
-		// Explicit paths — use as-is (escape hatch)
-		paths = args
-	} else if len(args) > 0 {
-		// Skill name — resolve via workspace with config options, falling back
-		// to a path when no such skill exists but the path does
-		skillDir, isPath, resolveErr := resolveSkillArg(rootDir, args[0], ConfigDetectOptions()...)
-		if resolveErr != nil {
-			return resolveErr
-		}
-		if isPath {
-			paths = args
-		} else {
-			rootDir = skillDir
-		}
-	} else {
-		// No args: workspace-aware mode
-		ctx, ctxErr := workspace.DetectContext(rootDir, ConfigDetectOptions()...)
-		if ctxErr == nil {
-			switch ctx.Type {
-			case workspace.ContextMultiSkill:
-				return runCheckBatch(cmd, ctx.Skills, format, strict, quiet, workspaceRoot)
-			case workspace.ContextSingleSkill:
-				rootDir = ctx.Skills[0].Dir
-			}
-		}
-		// ContextNone or error: fall through to CWD scan
+	targetDir, paths, batchSkills, err := resolveCheckScope(rootDir, args)
+	if err != nil {
+		return err
 	}
+	if len(batchSkills) > 0 {
+		return runCheckBatch(cmd, batchSkills, format, strict, quiet, workspaceRoot)
+	}
+	rootDir = targetDir
 
 	results, err := computeCheckResults(rootDir, paths, computeWorkspaceRelPrefix(workspaceRoot, rootDir), cmd.ErrOrStderr())
 	if err != nil {
@@ -239,9 +218,47 @@ func checkJSON(results []checkResult) (string, error) {
 	return buf.String(), err
 }
 
+func resolveCheckScope(rootDir string, args []string) (targetDir string, paths []string, batchSkills []workspace.SkillInfo, err error) {
+	if len(args) > 0 && workspace.LooksLikePath(args[0]) {
+		// Explicit paths — use as-is (escape hatch)
+		return rootDir, args, nil, nil
+	}
+	if len(args) > 0 {
+		// Skill name — resolve via workspace with config options, falling back
+		// to a path when no such skill exists but the path does
+		skillDir, isPath, resolveErr := resolveSkillArgWithConfig(rootDir, args[0])
+		if resolveErr != nil {
+			return "", nil, nil, resolveErr
+		}
+		if isPath {
+			return rootDir, args, nil, nil
+		}
+		return skillDir, nil, nil, nil
+	}
+
+	// No args: workspace-aware mode
+	ctx, ctxErr := detectWorkspaceWithConfig(rootDir)
+	if isProjectConfigError(ctxErr) {
+		return "", nil, nil, ctxErr
+	}
+	if ctxErr == nil {
+		switch ctx.Type {
+		case workspace.ContextMultiSkill:
+			return rootDir, nil, ctx.Skills, nil
+		case workspace.ContextSingleSkill:
+			return ctx.Skills[0].Dir, nil, nil, nil
+		}
+	}
+	// ContextNone or error: fall through to CWD scan
+	return rootDir, nil, nil, nil
+}
+
 // computeCheckResults runs the token limits checker and returns sorted results.
 func computeCheckResults(rootDir string, paths []string, workspaceRelPrefix string, errW io.Writer) ([]checkResult, error) {
-	cfg, usedLegacy := resolveLimitsConfig(rootDir)
+	cfg, usedLegacy, err := resolveLimitsConfig(rootDir)
+	if err != nil {
+		return nil, err
+	}
 	if usedLegacy {
 		_, _ = fmt.Fprintf(errW, "⚠️  Using legacy .token-limits.json — consider moving limits to .waza.yaml\n")
 	}
@@ -291,6 +308,23 @@ type skillCheckReport struct {
 	Error         string        `json:"error,omitempty"`
 }
 
+func writeBatchCheckJSON(out io.Writer, skillReports []skillCheckReport) error {
+	report := batchCheckReport{
+		Timestamp: nowISO(),
+		Skills:    skillReports,
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(report); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprint(out, buf.String()); err != nil {
+		return fmt.Errorf("writing output: %w", err)
+	}
+	return nil
+}
+
 // runCheckBatch runs token limit checks for each skill in a multi-skill workspace.
 func runCheckBatch(cmd *cobra.Command, skills []workspace.SkillInfo, format string, strict bool, quiet bool, workspaceRoot string) error {
 	out := cmd.OutOrStdout()
@@ -311,6 +345,9 @@ func runCheckBatch(cmd *cobra.Command, skills []workspace.SkillInfo, format stri
 
 		results, err := computeCheckResults(si.Dir, nil, computeWorkspaceRelPrefix(workspaceRoot, si.Dir), cmd.ErrOrStderr())
 		if err != nil {
+			if isProjectConfigError(err) {
+				return err
+			}
 			checkErrors = append(checkErrors, fmt.Errorf("checking skill %q: %w", si.Name, err))
 			fmt.Fprintf(cmd.ErrOrStderr(), "  ⚠️  %s: %s\n", si.Name, err) //nolint:errcheck // best-effort warning on stderr; a failed write is not actionable
 			if format == "json" {
@@ -347,18 +384,8 @@ func runCheckBatch(cmd *cobra.Command, skills []workspace.SkillInfo, format stri
 	}
 
 	if format == "json" {
-		report := batchCheckReport{
-			Timestamp: nowISO(),
-			Skills:    skillReports,
-		}
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(report); err != nil {
+		if err := writeBatchCheckJSON(out, skillReports); err != nil {
 			return err
-		}
-		if _, err := fmt.Fprint(out, buf.String()); err != nil {
-			return fmt.Errorf("writing output: %w", err)
 		}
 	}
 

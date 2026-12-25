@@ -40,8 +40,9 @@ var newChatEngine = func(modelID string) execution.AgentEngine {
 
 func newSuggestCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "suggest [skill-name | paths...]",
-		Short: "Get optimization suggestions",
+		Use:          "suggest [skill-name | paths...]",
+		Short:        "Get optimization suggestions",
+		SilenceUsage: true,
 		Long: `Analyze markdown files for token optimization opportunities.
 
 Paths may be files or directories (scanned recursively for .md/.mdx files).
@@ -114,35 +115,19 @@ func runSuggest(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("getting current directory: %w", err)
 	}
 
-	var filePaths []string
 	workspaceRoot := rootDir
+	targetDir, filePaths, batchSkills, err := resolveSuggestScope(rootDir, args)
+	if err != nil {
+		return err
+	}
+	if len(batchSkills) > 0 {
+		return runSuggestBatch(cmd, batchSkills, format, minSavings, copilot, modelID, workspaceRoot)
+	}
+	rootDir = targetDir
 
-	if len(args) > 0 && workspace.LooksLikePath(args[0]) {
-		// Explicit paths — use as-is (escape hatch)
-		filePaths = args
-	} else if len(args) > 0 {
-		// Skill name — resolve via workspace with config options
-		ctx, ctxErr := workspace.DetectContext(rootDir, ConfigDetectOptions()...)
-		if ctxErr != nil {
-			return fmt.Errorf("detecting workspace: %w", ctxErr)
-		}
-		si, findErr := workspace.FindSkill(ctx, args[0])
-		if findErr != nil {
-			return findErr
-		}
-		rootDir = si.Dir
-	} else {
-		// No args: workspace-aware mode
-		ctx, ctxErr := workspace.DetectContext(rootDir, ConfigDetectOptions()...)
-		if ctxErr == nil {
-			switch ctx.Type {
-			case workspace.ContextMultiSkill:
-				return runSuggestBatch(cmd, ctx.Skills, format, minSavings, copilot, modelID, workspaceRoot)
-			case workspace.ContextSingleSkill:
-				rootDir = ctx.Skills[0].Dir
-			}
-		}
-		// ContextNone or error: fall through to CWD scan
+	limitsCfg, usedLegacy, err := resolveLimitsConfig(rootDir)
+	if err != nil {
+		return err
 	}
 
 	counter, err := tokens.NewCounter(tokens.TokenizerDefault)
@@ -175,10 +160,10 @@ func runSuggest(cmd *cobra.Command, args []string) error {
 	var analyses []fileAnalysis
 	if copilot {
 		stopSpinner := spinner.Start(errOut, "🤖 Analyzing with Copilot...")
-		analyses, err = collectFileAnalyses(rootDir, filePaths, counter, engine, cmd, wsPrefix)
+		analyses, err = collectFileAnalysesWithConfig(rootDir, filePaths, limitsCfg, usedLegacy, counter, engine, cmd, wsPrefix)
 		stopSpinner()
 	} else {
-		analyses, err = collectFileAnalyses(rootDir, filePaths, counter, nil, cmd, wsPrefix)
+		analyses, err = collectFileAnalysesWithConfig(rootDir, filePaths, limitsCfg, usedLegacy, counter, nil, cmd, wsPrefix)
 	}
 	if err != nil {
 		return err
@@ -198,10 +183,52 @@ func runSuggest(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// collectFileAnalyses discovers and analyzes files in rootDir.
+type resolvedLimits struct {
+	cfg        checks.TokenLimitsConfig
+	usedLegacy bool
+}
+
+func resolveSuggestScope(rootDir string, args []string) (targetDir string, filePaths []string, batchSkills []workspace.SkillInfo, err error) {
+	if len(args) > 0 && workspace.LooksLikePath(args[0]) {
+		// Explicit paths — use as-is (escape hatch)
+		return rootDir, args, nil, nil
+	}
+	if len(args) > 0 {
+		// Skill name — resolve via workspace with config options
+		ctx, ctxErr := detectWorkspaceWithConfig(rootDir)
+		if ctxErr != nil {
+			if isProjectConfigError(ctxErr) {
+				return "", nil, nil, ctxErr
+			}
+			return "", nil, nil, fmt.Errorf("detecting workspace: %w", ctxErr)
+		}
+		si, findErr := workspace.FindSkill(ctx, args[0])
+		if findErr != nil {
+			return "", nil, nil, findErr
+		}
+		return si.Dir, nil, nil, nil
+	}
+
+	// No args: workspace-aware mode
+	ctx, ctxErr := detectWorkspaceWithConfig(rootDir)
+	if isProjectConfigError(ctxErr) {
+		return "", nil, nil, ctxErr
+	}
+	if ctxErr == nil {
+		switch ctx.Type {
+		case workspace.ContextMultiSkill:
+			return rootDir, nil, ctx.Skills, nil
+		case workspace.ContextSingleSkill:
+			return ctx.Skills[0].Dir, nil, nil, nil
+		}
+	}
+	// ContextNone or error: fall through to CWD scan
+	return rootDir, nil, nil, nil
+}
+
+// collectFileAnalysesWithConfig discovers and analyzes files in rootDir using pre-resolved limits.
 // When engine is non-nil, Copilot-based analysis is used; otherwise heuristic analysis.
-func collectFileAnalyses(rootDir string, paths []string, counter tokens.Counter, engine execution.AgentEngine, cmd *cobra.Command, workspaceRelPrefix string) ([]fileAnalysis, error) {
-	cfg, usedLegacy := resolveLimitsConfig(rootDir)
+func collectFileAnalysesWithConfig(rootDir string, paths []string, cfg checks.TokenLimitsConfig, usedLegacy bool, counter tokens.Counter, engine execution.AgentEngine, cmd *cobra.Command, workspaceRelPrefix string) ([]fileAnalysis, error) {
 	if usedLegacy {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "⚠️  Using legacy .token-limits.json — consider moving limits to .waza.yaml\n")
 	}
@@ -308,8 +335,25 @@ func collectFileAnalyses(rootDir string, paths []string, counter tokens.Counter,
 	return analyses, nil
 }
 
+func resolveSkillLimitsConfigs(skills []workspace.SkillInfo) ([]resolvedLimits, error) {
+	limits := make([]resolvedLimits, len(skills))
+	for i, si := range skills {
+		cfg, usedLegacy, err := resolveLimitsConfig(si.Dir)
+		if err != nil {
+			return nil, err
+		}
+		limits[i] = resolvedLimits{cfg: cfg, usedLegacy: usedLegacy}
+	}
+	return limits, nil
+}
+
 // runSuggestBatch runs token suggestions for each skill in a multi-skill workspace.
 func runSuggestBatch(cmd *cobra.Command, skills []workspace.SkillInfo, format string, minSavings int, copilot bool, modelID string, workspaceRoot string) error {
+	skillLimits, err := resolveSkillLimitsConfigs(skills)
+	if err != nil {
+		return err
+	}
+
 	counter, err := tokens.NewCounter(tokens.TokenizerDefault)
 	if err != nil {
 		return err
@@ -336,7 +380,7 @@ func runSuggestBatch(cmd *cobra.Command, skills []workspace.SkillInfo, format st
 			fmt.Fprintf(out, "─── %s ───\n", si.Name) //nolint:errcheck // best-effort CLI output; a failed write to the stream is not actionable
 		}
 
-		analyses, aErr := collectFileAnalyses(si.Dir, nil, counter, engine, cmd, computeWorkspaceRelPrefix(workspaceRoot, si.Dir))
+		analyses, aErr := collectFileAnalysesWithConfig(si.Dir, nil, skillLimits[i].cfg, skillLimits[i].usedLegacy, counter, engine, cmd, computeWorkspaceRelPrefix(workspaceRoot, si.Dir))
 		if aErr != nil {
 			fmt.Fprintf(errOut, "  ⚠️  %s: %s\n", si.Name, aErr) //nolint:errcheck // best-effort warning on stderr; a failed write is not actionable
 			continue

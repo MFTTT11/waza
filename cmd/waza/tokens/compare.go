@@ -24,8 +24,9 @@ const defaultSkillsBaseRef = "origin/main"
 
 func newCompareCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "compare [refs...]",
-		Short: "Compare markdown tokens between git refs",
+		Use:          "compare [refs...]",
+		Short:        "Compare markdown tokens between git refs",
+		SilenceUsage: true,
 		Long: `Compare markdown token counts between git refs.
 
 With no arguments, compares HEAD to the working tree.
@@ -161,17 +162,8 @@ func runCompare(cmd *cobra.Command, args []string) error {
 
 	// Load token limits when --strict or --threshold is set — both need limit awareness
 	if strict || threshold > 0 {
-		cfg := loadCompareLimitsConfig(rootDir)
-		for i := range comparisons {
-			if comparisons[i].After != nil {
-				lr := checks.GetLimitForFile(comparisons[i].File, cfg)
-				comparisons[i].Limit = lr.Limit
-				comparisons[i].OverLimit = comparisons[i].After.Tokens > lr.Limit
-				// Absolute limit breaches only cause failure when --strict is set
-				if strict && comparisons[i].OverLimit {
-					comparisons[i].Exceeded = true
-				}
-			}
+		if err := applyCompareLimits(rootDir, comparisons, strict); err != nil {
+			return err
 		}
 	}
 
@@ -275,7 +267,7 @@ func listRefFiles(dir, ref string) map[string]bool {
 }
 
 // skillRootsForRef discovers skill directories for a given ref.
-func skillRootsForRef(rootDir, ref string) []string {
+func skillRootsForRef(rootDir, ref string) ([]string, error) {
 	roots := []string{"skills", ".github/skills"}
 	addRoot := func(v string) {
 		v = strings.Trim(strings.TrimSpace(filepath.ToSlash(v)), "/")
@@ -291,23 +283,24 @@ func skillRootsForRef(rootDir, ref string) []string {
 	}
 
 	if ref == git.WorkingTreeRef {
-		cfg, err := projectconfig.Load(rootDir)
-		if err == nil {
-			addRoot(cfg.Paths.Skills)
+		cfg, err := loadProjectConfig(rootDir)
+		if err != nil {
+			return nil, err
 		}
-		return roots
+		addRoot(cfg.Paths.Skills)
+		return roots, nil
 	}
 
 	raw, err := git.GetFileFromRef(rootDir, ".waza.yaml", ref)
 	if err != nil {
-		return roots
+		return roots, nil
 	}
 	var cfg projectconfig.ProjectConfig
 	decoder := yaml.NewDecoder(strings.NewReader(raw))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err == nil {
 		addRoot(cfg.Paths.Skills)
-		return roots
+		return roots, nil
 	}
 
 	// Fallback: decode only the paths.skills field without strict KnownFields
@@ -321,7 +314,7 @@ func skillRootsForRef(rootDir, ref string) []string {
 	if err := fallbackDecoder.Decode(&minimal); err == nil {
 		addRoot(minimal.Paths.Skills)
 	}
-	return roots
+	return roots, nil
 }
 
 // filterSkillFiles returns only SKILL.md files under the given roots.
@@ -348,8 +341,14 @@ func filterSkillFiles(files map[string]bool, roots []string) map[string]bool {
 
 // compareSkillRefs compares only SKILL.md files under configured skill roots.
 func compareSkillRefs(baseRef, headRef, rootDir string) ([]fileComparison, error) {
-	baseRoots := skillRootsForRef(rootDir, baseRef)
-	headRoots := skillRootsForRef(rootDir, headRef)
+	baseRoots, err := skillRootsForRef(rootDir, baseRef)
+	if err != nil {
+		return nil, err
+	}
+	headRoots, err := skillRootsForRef(rootDir, headRef)
+	if err != nil {
+		return nil, err
+	}
 
 	baseFiles := filterSkillFiles(listRefFiles(rootDir, baseRef), baseRoots)
 	headFiles := filterSkillFiles(listRefFiles(rootDir, headRef), headRoots)
@@ -628,11 +627,33 @@ func compareJSON(comparisons []fileComparison, summary comparisonSummary, baseRe
 	return sb.String(), nil
 }
 
+func applyCompareLimits(rootDir string, comparisons []fileComparison, strict bool) error {
+	cfg, err := loadCompareLimitsConfig(rootDir)
+	if err != nil {
+		return err
+	}
+	for i := range comparisons {
+		if comparisons[i].After != nil {
+			lr := checks.GetLimitForFile(comparisons[i].File, cfg)
+			comparisons[i].Limit = lr.Limit
+			comparisons[i].OverLimit = comparisons[i].After.Tokens > lr.Limit
+			// Absolute limit breaches only cause failure when --strict is set
+			if strict && comparisons[i].OverLimit {
+				comparisons[i].Exceeded = true
+			}
+		}
+	}
+	return nil
+}
+
 // loadCompareLimitsConfig loads token limits from .waza.yaml, falling back to
 // .token-limits.json, then built-in defaults.
-func loadCompareLimitsConfig(rootDir string) checks.TokenLimitsConfig {
-	pcfg, err := projectconfig.Load(rootDir)
-	if err == nil && pcfg.Tokens.Limits != nil && pcfg.Tokens.Limits.Defaults != nil {
+func loadCompareLimitsConfig(rootDir string) (checks.TokenLimitsConfig, error) {
+	pcfg, err := loadProjectConfig(rootDir)
+	if err != nil {
+		return checks.TokenLimitsConfig{}, err
+	}
+	if pcfg.Tokens.Limits != nil && pcfg.Tokens.Limits.Defaults != nil {
 		overrides := pcfg.Tokens.Limits.Overrides
 		if overrides == nil {
 			overrides = map[string]int{}
@@ -640,11 +661,11 @@ func loadCompareLimitsConfig(rootDir string) checks.TokenLimitsConfig {
 		return checks.TokenLimitsConfig{
 			Defaults:  pcfg.Tokens.Limits.Defaults,
 			Overrides: overrides,
-		}
+		}, nil
 	}
 	cfg, err := checks.LoadLimitsConfig(rootDir)
 	if err != nil {
-		return checks.DefaultLimits
+		return checks.DefaultLimits, nil
 	}
-	return cfg
+	return cfg, nil
 }

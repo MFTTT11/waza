@@ -17,8 +17,9 @@ import (
 
 func newCountCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "count [skill-name | paths...]",
-		Short: "Count tokens in markdown files",
+		Use:          "count [skill-name | paths...]",
+		Short:        "Count tokens in markdown files",
+		SilenceUsage: true,
 		Long: `Count tokens in markdown files.
 
 Paths may be files or directories (scanned recursively for .md/.mdx files).
@@ -100,7 +101,7 @@ func runCount(cmd *cobra.Command, args []string) error {
 	// If the first arg looks like a skill name (not a path), resolve via workspace,
 	// falling back to a path when no such skill exists but the path does.
 	if len(args) > 0 && !workspace.LooksLikePath(args[0]) {
-		skillDir, isPath, resolveErr := resolveSkillArg(rootDir, args[0])
+		skillDir, isPath, resolveErr := resolveSkillArgWithConfig(rootDir, args[0])
 		if resolveErr != nil {
 			return resolveErr
 		}
